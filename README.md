@@ -2,7 +2,7 @@
 
 为 Windows 版 Codex Desktop 添加一个轻量的置顶按钮，让 Codex 窗口可以保持在其他窗口上方。
 
-这个项目采用原生 Win32 C++ 实现。按钮会跟随 Codex 标题栏、自动适配标题栏明暗配色，并与 Codex 主窗口建立原生 owner 关系，因此 Codex 最小化、隐藏或关闭时，按钮会同步响应，不会留下一个延迟消失的悬浮控件。
+这个项目采用原生 Win32 C++ 实现。图钉跟随 Codex 标题栏，自动适配浅色和深色界面。拖动窗口时只更新图钉坐标，复用 Windows 已经绘制好的图像。
 
 > 这不是 OpenAI 官方插件，也不会修改、注入或重新打包 Codex 的签名 MSIX。它是一个仅在本机运行的窗口辅助程序。
 
@@ -25,7 +25,7 @@
 
 ## 安装
 
-1. 在仓库的 **Releases** 页面下载最新的 `CodexPin-Windows-v1.0.2.zip`。
+1. 在 [Releases](https://github.com/liyizhen23/codex-pin-windows/releases/latest) 页面下载 `CodexPin-Windows-v1.1.0.zip`。
 2. 解压全部文件。
 3. 在解压目录打开 PowerShell，运行：
 
@@ -64,13 +64,15 @@ powershell -ExecutionPolicy Bypass -File .\Uninstall-CodexPin.ps1
 
 ## 实现说明
 
-Codex Pin 通过 `SetWinEventHook` 监听窗口创建、前台切换、位置变化、显示/隐藏和最小化事件；发现窗口时会忽略 Codex 的隐藏 Electron 窗口，并使用 `SetWindowPos(HWND_TOPMOST)` 切换可见主窗口的层级。图钉本身是一个透明、不可激活的 Win32 layered window，并以 Codex 主窗口作为 owner。
+Codex Pin 通过 `SetWinEventHook` 监听主窗口的前台切换、位置变化、显示、隐藏和最小化事件。程序只绑定可见的 Codex 主窗口，忽略内部渲染窗口的移动和销毁事件。图钉是一个透明、不可激活的 Win32 分层窗口，以 Codex 主窗口作为 owner。
+
+窗口移动或调整大小时，程序直接读取客户区右上角的屏幕坐标。缩放比例和置顶状态不变时，移动路径只调用 `SetWindowPos` 更新位置，跳过重复坐标、屏幕取色、位图重绘和层级调整。图钉和 Codex 仍属于不同进程，快速拖动时可能有少量延迟。
 
 程序仅检查本机窗口与进程路径，不读取对话内容，不联网，也不收集遥测。若 Codex 将来改变 Windows 包名、进程名或窗口实现，窗口识别逻辑可能需要同步调整。
 
-## 性能
+## 跟随测试
 
-在开发机的一次空闲测试中，程序私有内存约 1.3 MB、工作集约 7.6 MB，3 秒采样内 CPU 增量为 0 ms。实际数据会因系统版本与运行环境不同而变化。
+在安装了 MSVC 的 Windows 环境运行 `.\build.ps1 -Test` 可构建并检查连续移动、调整大小、重复通知和内部窗口销毁时的行为。测试使用独立窗口，不操作正在运行的 Codex。
 
 ## 许可
 

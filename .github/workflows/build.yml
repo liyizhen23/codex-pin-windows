@@ -14,7 +14,7 @@ jobs:
 
       - name: Build native executable
         shell: pwsh
-        run: .\build.ps1
+        run: .\build.ps1 -Test
 
       - name: Upload executable
         uses: actions/upload-artifact@v7

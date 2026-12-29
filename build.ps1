@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$Test)
 
 $ErrorActionPreference = 'Stop'
 
@@ -53,3 +53,12 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "构建完成：$outputPath"
+
+if ($Test) {
+    $testPath = Join-Path $distDir 'FollowWindowTest.exe'
+    & cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MT "/Fo$distDir\FollowWindowTest.obj" `
+        "$repoRoot\tests\FollowWindowTest.cpp" /link /SUBSYSTEM:CONSOLE user32.lib gdi32.lib "/OUT:$testPath"
+    if ($LASTEXITCODE -ne 0) { throw 'Test build failed' }
+    & $testPath
+    if ($LASTEXITCODE -ne 0) { throw 'Window tracking test failed' }
+}

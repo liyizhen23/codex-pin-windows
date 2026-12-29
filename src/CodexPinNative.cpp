@@ -24,6 +24,8 @@ HWND g_button = nullptr;
 HWND g_target = nullptr;
 bool g_hovered = false;
 bool g_mutatingTarget = false;
+bool g_lastPinned = false;
+POINT g_anchor{};
 UINT g_dpi = 96;
 RECT g_buttonRect{};
 COLORREF g_sampledBackground = RGB(246, 246, 246);
@@ -118,17 +120,6 @@ bool IsPinned() {
            (GetWindowLongPtrW(g_target, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 }
 
-bool GetTargetBounds(RECT& rect) {
-    if (!g_target || !IsWindow(g_target)) {
-        return false;
-    }
-    if (SUCCEEDED(DwmGetWindowAttribute(
-            g_target, DWMWA_EXTENDED_FRAME_BOUNDS, &rect, sizeof(rect)))) {
-        return true;
-    }
-    return GetWindowRect(g_target, &rect) != FALSE;
-}
-
 COLORREF FallbackBackgroundColor() {
     BOOL dark = FALSE;
     constexpr DWORD kDwmUseImmersiveDarkMode = 20;
@@ -142,6 +133,10 @@ COLORREF FallbackBackgroundColor() {
 void SampleTitlebarBackground() {
     const int sampleX = g_buttonRect.left - max(4, MulDiv(6, static_cast<int>(g_dpi), 96));
     const int sampleY = g_buttonRect.top + (g_buttonRect.bottom - g_buttonRect.top) / 2;
+    if (GetAncestor(WindowFromPoint({sampleX, sampleY}), GA_ROOT) != g_target) {
+        g_sampledBackground = FallbackBackgroundColor();
+        return;
+    }
     HDC screen = GetDC(nullptr);
     if (!screen) {
         g_sampledBackground = FallbackBackgroundColor();
@@ -179,29 +174,7 @@ void DrawPin(Graphics& graphics, float width, float height, const Color& color, 
     graphics.Restore(state);
 }
 
-void RenderButton() {
-    if (!g_button || !IsWindow(g_button)) {
-        return;
-    }
-
-    const int width = max(1L, g_buttonRect.right - g_buttonRect.left);
-    const int height = max(1L, g_buttonRect.bottom - g_buttonRect.top);
-    HDC screen = GetDC(nullptr);
-    HDC memory = CreateCompatibleDC(screen);
-
-    BITMAPINFO bitmapInfo{};
-    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmapInfo.bmiHeader.biWidth = width;
-    bitmapInfo.bmiHeader.biHeight = -height;
-    bitmapInfo.bmiHeader.biPlanes = 1;
-    bitmapInfo.bmiHeader.biBitCount = 32;
-    bitmapInfo.bmiHeader.biCompression = BI_RGB;
-
-    void* pixels = nullptr;
-    HBITMAP bitmap = CreateDIBSection(screen, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
-    ZeroMemory(pixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
-
+void DrawButton(HDC memory, int width, int height) {
     Graphics graphics(memory);
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);
     graphics.SetPixelOffsetMode(PixelOffsetModeHighQuality);
@@ -232,6 +205,38 @@ void RenderButton() {
         static_cast<float>(height),
         Color(iconAlpha, foreground, foreground, foreground),
         scale);
+}
+
+void RenderButton() {
+    if (!g_button || !IsWindow(g_button)) {
+        return;
+    }
+
+    const int width = max(1L, g_buttonRect.right - g_buttonRect.left);
+    const int height = max(1L, g_buttonRect.bottom - g_buttonRect.top);
+    HDC screen = GetDC(nullptr);
+    HDC memory = CreateCompatibleDC(screen);
+
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = width;
+    bitmapInfo.bmiHeader.biHeight = -height;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+    void* pixels = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
+    if (!memory || !bitmap || !pixels) {
+        if (bitmap) DeleteObject(bitmap);
+        if (memory) DeleteDC(memory);
+        ReleaseDC(nullptr, screen);
+        return;
+    }
+    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
+    ZeroMemory(pixels, static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+
+    DrawButton(memory, width, height);
 
     POINT destination{g_buttonRect.left, g_buttonRect.top};
     SIZE size{width, height};
@@ -252,42 +257,52 @@ void HideButton() {
     }
 }
 
-void PositionButton() {
-    if (!g_target || !IsWindow(g_target) || !IsWindowVisible(g_target) || IsIconic(g_target)) {
+// Codex draws the title bar in its client area. Read the current top-right
+// corner directly; the compositor's frame bounds can still be one frame old.
+bool GetAnchor(POINT& anchor) {
+    RECT client{};
+    if (!GetClientRect(g_target, &client)) return false;
+    anchor = {client.right, client.top};
+    return ClientToScreen(g_target, &anchor) != FALSE;
+}
+
+void PositionButton(bool refreshColor = false) {
+    POINT anchor{};
+    if (!g_target || !IsWindowVisible(g_target) || IsIconic(g_target) || !GetAnchor(anchor)) {
         HideButton();
         return;
     }
 
-    RECT targetBounds{};
-    if (!GetTargetBounds(targetBounds)) {
-        HideButton();
+    const UINT dpi = GetDpiForWindow(g_target);
+    const bool pinned = IsPinned();
+    const bool relayout = !IsWindowVisible(g_button) || dpi != g_dpi || refreshColor;
+    if (!relayout && pinned == g_lastPinned) {
+        // Windows retains the layered bitmap. Move it in the callback itself,
+        // without another message, screen readback, redraw or Z-order change.
+        const int dx = anchor.x - g_anchor.x;
+        const int dy = anchor.y - g_anchor.y;
+        if (dx == 0 && dy == 0) return;
+        if (SetWindowPos(g_button, nullptr, g_buttonRect.left + dx, g_buttonRect.top + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING)) {
+            OffsetRect(&g_buttonRect, dx, dy);
+            g_anchor = anchor;
+        }
         return;
     }
 
-    g_dpi = GetDpiForWindow(g_target);
-    if (!g_dpi) {
-        g_dpi = 96;
-    }
-    const int width = MulDiv(34, static_cast<int>(g_dpi), 96);
-    const int height = MulDiv(30, static_cast<int>(g_dpi), 96);
-    const int nativeCaptionWidth = GetSystemMetricsForDpi(SM_CXSIZE, g_dpi);
-    const int captionWidth = max(nativeCaptionWidth, MulDiv(46, static_cast<int>(g_dpi), 96));
-    const int rightMargin = MulDiv(8, static_cast<int>(g_dpi), 96);
-    const int topMargin = MulDiv(5, static_cast<int>(g_dpi), 96);
-    const int x = targetBounds.right - (3 * captionWidth) - width - rightMargin;
-    const int y = targetBounds.top + topMargin;
+    g_dpi = dpi ? dpi : 96;
+    const int width = MulDiv(34, g_dpi, 96);
+    const int height = MulDiv(30, g_dpi, 96);
+    const int captionWidth = max(GetSystemMetricsForDpi(SM_CXSIZE, g_dpi), MulDiv(46, g_dpi, 96));
+    const int x = anchor.x - 3 * captionWidth - width - MulDiv(8, g_dpi, 96);
+    const int y = anchor.y + MulDiv(5, g_dpi, 96);
+    g_anchor = anchor;
     g_buttonRect = {x, y, x + width, y + height};
-
-    SampleTitlebarBackground();
+    g_lastPinned = pinned;
+    if (relayout) SampleTitlebarBackground();
     RenderButton();
-    SetWindowPos(
-        g_button,
-        IsPinned() ? HWND_TOPMOST : HWND_NOTOPMOST,
-        x,
-        y,
-        width,
-        height,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_button, pinned ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, width, height,
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 }
 
 void UnbindTarget() {
@@ -308,7 +323,7 @@ void BindTarget(HWND hwnd) {
         g_target = hwnd;
         SetWindowLongPtrW(g_button, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(g_target));
     }
-    PositionButton();
+    PositionButton(true);
 }
 
 void TogglePin() {
@@ -333,14 +348,6 @@ void TogglePin() {
         0,
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     g_mutatingTarget = false;
-    SetWindowPos(
-        g_button,
-        shouldPin ? HWND_TOPMOST : HWND_NOTOPMOST,
-        0,
-        0,
-        0,
-        0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     PostMessageW(g_button, kRenderMessage, 0, 0);
 }
 
@@ -349,7 +356,7 @@ void CALLBACK WinEventCallback(
     DWORD event,
     HWND hwnd,
     LONG objectId,
-    LONG,
+    LONG childId,
     DWORD,
     DWORD) {
     if (!hwnd || hwnd == g_button) {
@@ -361,36 +368,27 @@ void CALLBACK WinEventCallback(
     }
 
     if (event == EVENT_SYSTEM_FOREGROUND) {
-        const HWND root = GetAncestor(hwnd, GA_ROOT);
-        if (g_target && root == g_target) {
-            PositionButton();
-        } else if (!g_target && IsVisibleCodexWindow(root)) {
-            BindTarget(root);
+        if (hwnd == g_target) {
+            PositionButton(true);
+        } else {
+            BindTarget(hwnd);
         }
         return;
     }
 
-    if (objectId != OBJID_WINDOW) {
-        return;
-    }
+    if (objectId != OBJID_WINDOW || childId != CHILDID_SELF) return;
 
-    const HWND root = GetAncestor(hwnd, GA_ROOT);
-    if (g_target && (hwnd == g_target || root == g_target)) {
+    // Renderer child windows also move and disappear during a drag. They
+    // must never reposition or detach the pin belonging to the main window.
+    if (hwnd == g_target) {
         if (event == EVENT_OBJECT_DESTROY || event == EVENT_OBJECT_HIDE ||
             event == EVENT_SYSTEM_MINIMIZESTART) {
             UnbindTarget();
-        } else if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_LOCATIONCHANGE ||
-                   event == EVENT_SYSTEM_MINIMIZEEND) {
-            PositionButton();
+        } else {
+            PositionButton(event != EVENT_OBJECT_LOCATIONCHANGE);
         }
-        return;
-    }
-
-    if (!g_target && (event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW ||
-                      event == EVENT_SYSTEM_MINIMIZEEND)) {
-        if (IsVisibleCodexWindow(root)) {
-            BindTarget(root);
-        }
+    } else if (!g_target && (event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_MINIMIZEEND)) {
+        BindTarget(hwnd);
     }
 }
 
@@ -461,12 +459,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             break;
         case kRenderMessage:
-            RenderButton();
+            PositionButton();
             return 0;
         case WM_DISPLAYCHANGE:
         case WM_SETTINGCHANGE:
+        case WM_THEMECHANGED:
+            PositionButton(true);
+            return 0;
         case WM_DPICHANGED:
-            PositionButton();
+            // SetWindowPos may synchronously deliver this while crossing monitors.
+            PostMessageW(hwnd, kRenderMessage, 0, 0);
             return 0;
         case WM_DESTROY:
             UnregisterHotKey(hwnd, kHotkeyId);
@@ -528,7 +530,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     RegisterHotKey(g_button, kHotkeyId, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
     AddEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);
     AddEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);
-    AddEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE);
+    AddEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);
     AddEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE);
 
     if (const HWND existing = FindCodexWindow()) {
